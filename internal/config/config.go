@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -138,26 +141,232 @@ func Load(path string) (Config, error) {
 }
 
 func LoadOrCreate(path string) (Config, error) {
-	cfg, err := Load(path)
-	if err == nil {
+	return NewStore(path, nil).LoadOrRepair()
+}
+
+type Store struct {
+	mu   sync.Mutex
+	path string
+	log  *slog.Logger
+}
+
+func NewStore(path string, log *slog.Logger) *Store {
+	return &Store{path: path, log: log}
+}
+
+func (s *Store) Path() string { return s.path }
+
+func (s *Store) LoadOrRepair() (Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return Config{}, fmt.Errorf("create config directory: %w", err)
+	}
+	data, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg := Defaults()
+		if err := s.writeLocked(cfg); err != nil {
+			return Config{}, err
+		}
 		return cfg, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return Config{}, err
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
 	}
-	cfg = Defaults()
+
+	cfg, err := decode(data)
+	if err != nil {
+		s.warn("configuration could not be decoded; restoring defaults", "error", err)
+		if err := s.backupAndWriteDefaultsLocked(data); err != nil {
+			return Config{}, err
+		}
+		return Defaults(), nil
+	}
+
+	repaired := cfg.mergeDefaults()
+	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
+		s.warn("configuration is invalid; restoring defaults", "error", err)
+		if err := s.backupAndWriteDefaultsLocked(data); err != nil {
+			return Config{}, err
+		}
+		return Defaults(), nil
+	}
+	if repaired {
+		s.warn("configuration was missing required settings; defaults were added")
+		if err := atomicWrite(s.path+".bak", data, 0600); err != nil {
+			return Config{}, fmt.Errorf("back up incomplete config: %w", err)
+		}
+		if err := s.writeLocked(cfg); err != nil {
+			return Config{}, err
+		}
+	}
+	for _, warning := range cfg.Warnings() {
+		s.warn("configuration warning", "detail", warning)
+	}
+	return cfg, nil
+}
+
+func (s *Store) SaveYAML(data []byte) (Config, error) {
+	cfg, err := decode(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("decode config: %w", err)
+	}
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("validate config: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return Config{}, fmt.Errorf("create config directory: %w", err)
+	}
+	if err := s.writeLocked(cfg); err != nil {
 		return Config{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return Config{}, fmt.Errorf("create config directory: %w", err)
+	return cfg, nil
+}
+
+func (s *Store) Save(cfg Config) error {
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("validate config: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	return s.writeLocked(cfg)
+}
+
+func (s *Store) YAML() ([]byte, error) {
+	cfg, err := s.LoadOrRepair()
+	if err != nil {
+		return nil, err
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
-		return Config{}, fmt.Errorf("encode default config: %w", err)
+		return nil, fmt.Errorf("encode config: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return Config{}, fmt.Errorf("write default config: %w", err)
+	return data, nil
+}
+
+func decode(data []byte) (Config, error) {
+	var cfg Config
+	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil {
+		return Config{}, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return Config{}, errors.New("multiple YAML documents are not supported")
+		}
+		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func (c *Config) mergeDefaults() bool {
+	defaults := Defaults()
+	repaired := false
+	if strings.TrimSpace(c.CheckInterval) == "" {
+		c.CheckInterval = defaults.CheckInterval
+		repaired = true
+	}
+	if c.Modes == nil {
+		c.Modes = make(map[Mode]ModeSettings, len(defaults.Modes))
+		repaired = true
+	}
+	for mode, settings := range defaults.Modes {
+		if _, ok := c.Modes[mode]; !ok {
+			c.Modes[mode] = settings
+			repaired = true
+		}
+	}
+	return repaired
+}
+
+func (c *Config) Normalize() {
+	c.CheckInterval = strings.TrimSpace(c.CheckInterval)
+	for mode, settings := range c.Modes {
+		for i := range settings.Launch {
+			settings.Launch[i].Path = strings.TrimSpace(settings.Launch[i].Path)
+			for j := range settings.Launch[i].Args {
+				settings.Launch[i].Args[j] = strings.TrimSpace(settings.Launch[i].Args[j])
+			}
+		}
+		for i := range settings.Keep {
+			settings.Keep[i] = strings.TrimSpace(settings.Keep[i])
+		}
+		for i := range settings.Terminate {
+			settings.Terminate[i] = strings.TrimSpace(settings.Terminate[i])
+		}
+		c.Modes[mode] = settings
+	}
+}
+
+func (c Config) Warnings() []string {
+	var warnings []string
+	for _, mode := range Modes {
+		for _, launch := range c.Modes[mode].Launch {
+			if _, err := os.Stat(launch.Path); err != nil {
+				warnings = append(warnings, fmt.Sprintf("%s launch path does not exist: %s", mode, launch.Path))
+			}
+		}
+	}
+	return warnings
+}
+
+func (s *Store) backupAndWriteDefaultsLocked(original []byte) error {
+	backupPath := s.path + ".bak"
+	if err := atomicWrite(backupPath, original, 0600); err != nil {
+		return fmt.Errorf("back up invalid config: %w", err)
+	}
+	return s.writeLocked(Defaults())
+}
+
+func (s *Store) writeLocked(cfg Config) error {
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := atomicWrite(s.path, data, 0600); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
+}
+
+func atomicWrite(path string, data []byte, mode os.FileMode) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".stateflow-config-*")
+	if err != nil {
+		return err
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+	if err := file.Chmod(mode); err != nil {
+		file.Close()
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
+}
+
+func (s *Store) warn(message string, args ...any) {
+	if s.log != nil {
+		s.log.Warn(message, args...)
+	}
 }

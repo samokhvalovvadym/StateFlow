@@ -94,3 +94,104 @@ modes:
 		t.Fatal("Load() accepted an unknown field")
 	}
 }
+
+func TestStoreRepairsMissingRequiredSections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "StateFlow", "config.yaml")
+	content := `modes:
+  coding:
+    keep: [" code.exe "]
+`
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewStore(path, nil).LoadOrRepair()
+	if err != nil {
+		t.Fatalf("LoadOrRepair() error = %v", err)
+	}
+	if cfg.CheckInterval != Defaults().CheckInterval {
+		t.Errorf("repaired interval = %q, want %q", cfg.CheckInterval, Defaults().CheckInterval)
+	}
+	for _, mode := range Modes {
+		if _, ok := cfg.Modes[mode]; !ok {
+			t.Errorf("repaired config missing %q mode", mode)
+		}
+	}
+	if got := cfg.Modes[Coding].Keep[0]; got != "code.exe" {
+		t.Errorf("trimmed process name = %q, want code.exe", got)
+	}
+	if backup, err := os.ReadFile(path + ".bak"); err != nil || string(backup) != content {
+		t.Errorf("incomplete config backup = %q, err=%v", backup, err)
+	}
+}
+
+func TestStoreBacksUpCorruptConfigAndRestoresDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "StateFlow", "config.yaml")
+	corrupt := []byte("check_interval: [this is broken\nmodes: ")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewStore(path, nil).LoadOrRepair()
+	if err != nil {
+		t.Fatalf("LoadOrRepair() error = %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("recovered config invalid: %v", err)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("backup not created: %v", err)
+	}
+	if string(backup) != string(corrupt) {
+		t.Errorf("backup contents = %q, want original %q", backup, corrupt)
+	}
+}
+
+func TestStoreSavesAndReloadsYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	store := NewStore(path, nil)
+	if _, err := store.LoadOrRepair(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Defaults()
+	settings := cfg.Modes[Work]
+	settings.Keep = []string{"editor.exe"}
+	cfg.Modes[Work] = settings
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	loaded, err := store.LoadOrRepair()
+	if err != nil {
+		t.Fatalf("LoadOrRepair() error = %v", err)
+	}
+	if got := loaded.Modes[Work].Keep; len(got) != 1 || got[0] != "editor.exe" {
+		t.Fatalf("saved keep list = %v", got)
+	}
+}
+
+func TestStoreRejectsInvalidDashboardSaveWithoutOverwriting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	store := NewStore(path, nil)
+	if _, err := store.LoadOrRepair(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveYAML([]byte("check_interval: 0s\n")); err == nil {
+		t.Fatal("SaveYAML accepted an invalid config")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("invalid save changed the existing config")
+	}
+}

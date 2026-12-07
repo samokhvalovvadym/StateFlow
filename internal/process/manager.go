@@ -18,6 +18,12 @@ type Manager struct {
 	log *slog.Logger
 }
 
+type Status struct {
+	Role    string `json:"role"`
+	Name    string `json:"name"`
+	Running bool   `json:"running"`
+}
+
 func NewManager(log *slog.Logger) *Manager {
 	return &Manager{log: log}
 }
@@ -86,6 +92,56 @@ func (m *Manager) Enforce(ctx context.Context, settings config.ModeSettings) err
 		m.log.Warn("terminated configured process; unsaved work may be lost", "name", name, "pid", candidate.Pid)
 	}
 	return errors.Join(failures...)
+}
+
+func (m *Manager) Statuses(ctx context.Context, settings config.ModeSettings) ([]Status, error) {
+	var statuses []Status
+	index := make(map[string]int)
+	add := func(role, name string) {
+		key := role + "\x00" + strings.ToLower(name)
+		if _, exists := index[key]; exists {
+			return
+		}
+		index[key] = len(statuses)
+		statuses = append(statuses, Status{Role: role, Name: name})
+	}
+	for _, spec := range settings.Launch {
+		add("launch", filepath.Base(spec.Path))
+	}
+	for _, name := range settings.Keep {
+		add("keep", name)
+	}
+	for _, name := range settings.Terminate {
+		add("terminate", name)
+	}
+	if len(statuses) == 0 {
+		return statuses, nil
+	}
+	targets := make(map[string]struct{})
+	for _, status := range statuses {
+		targets[strings.ToLower(status.Name)] = struct{}{}
+	}
+	running := make(map[string]bool)
+	items, err := process.Processes()
+	if err != nil {
+		return nil, fmt.Errorf("enumerate processes: %w", err)
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name, err := item.Name()
+		if err != nil {
+			continue
+		}
+		if _, ok := targets[strings.ToLower(name)]; ok {
+			running[strings.ToLower(name)] = true
+		}
+	}
+	for i := range statuses {
+		statuses[i].Running = running[strings.ToLower(statuses[i].Name)]
+	}
+	return statuses, nil
 }
 
 func isInWindowsDirectory(executable string) bool {
