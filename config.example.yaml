@@ -1,0 +1,16 @@
+# StateFlow only acts on process names explicitly listed below.
+# Launch paths must be full paths to trusted executables.
+check_interval: 5s
+modes:
+  work:
+    launch: []
+    keep: []
+    terminate: []
+  coding:
+    launch: []
+    keep: []
+    terminate: []
+  gaming:
+    launch: []
+    keep: []
+    terminate: []
